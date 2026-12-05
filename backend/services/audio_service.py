@@ -17,6 +17,25 @@ def _get_cookie_opt() -> dict:
         return {"cookiefile": str(LOCAL_COOKIES_PATH)}
     return {}
 
+_FORMAT_UNAVAILABLE_MARKERS = (
+    "requested format is not available",
+    "only images are available",
+)
+
+_BASE_YDL_OPTS = {
+    "quiet": True,
+    "no_warnings": True,
+    "nocheckcertificate": True,
+    "js_runtimes": {"deno": {}, "node": {}},
+    # Allow yt-dlp to fetch the EJS challenge solver if the bundled one is missing/outdated
+    "remote_components": ["ejs:github"],
+    "source_address": "0.0.0.0",  # Force IPv4
+}
+
+def _is_format_unavailable(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(marker in msg for marker in _FORMAT_UNAVAILABLE_MARKERS)
+
 def find_cached_audio(video_id: str) -> Optional[Path]:
     audio_dir = AUDIO_CACHE_DIR / video_id
     if not audio_dir.exists():
@@ -37,26 +56,11 @@ def find_cached_audio(video_id: str) -> Optional[Path]:
 
 def fetch_video_info(url: str) -> dict:
     ydl_opts = {
-        "quiet": True, 
-        "no_warnings": True, 
-        "noplaylist": True, 
+        **_BASE_YDL_OPTS,
+        "noplaylist": True,
         "skip_download": True,
-        "nocheckcertificate": True,
-        # 'tv' and 'android' clients are currently the strongest against cloud IP blocks
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv", "android", "mweb", "web"],
-                # Some videos now require 'web_creator' or 'web_embedded'
-                "player_skip": ["web"] 
-            }
-        },
-        "source_address": "0.0.0.0", # Force IPv4
+        "ignore_no_formats_error": True,
         "check_formats": False,
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (SMART-TV; LINUX; Tizen 5.0) AppleWebkit/537.36 (KHTML, like Gecko) SamsungBrowser/2.2 Chrome/63.0.3239.111 TV Safari/537.36",
-            "Accept": "*/*",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
         **_get_cookie_opt(),
     }
     try:
@@ -82,23 +86,27 @@ def download_audio(url: str, video_id: str) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     
     outtmpl = str(target_dir / "original.%(ext)s")
-    ydl_opts = {
+    base_opts = {
+        **_BASE_YDL_OPTS,
         "format": "bestaudio[ext=m4a]/bestaudio/best",
         "outtmpl": outtmpl,
-        "quiet": True,
-        "no_warnings": True,
-        "nocheckcertificate": True,
-        "extractor_args": {"youtube": {"player_client": ["tv", "android", "mweb"]}},
-        "source_address": "0.0.0.0",
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (SMART-TV; LINUX; Tizen 5.0) AppleWebkit/537.36 (KHTML, like Gecko) SamsungBrowser/2.2 Chrome/63.0.3239.111 TV Safari/537.36",
-        },
-        **_get_cookie_opt(),
     }
+    cookie_opt = _get_cookie_opt()
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
-            
+        try:
+            with yt_dlp.YoutubeDL({**base_opts, **cookie_opt}) as ydl:
+                ydl.download([url])
+        except yt_dlp.utils.DownloadError as e:
+            # With cookies, yt-dlp can't use cookie-less clients (android_vr) and the
+            # web/tv clients may only return storyboard images (SABR / PO token /
+            # failed JS challenge / stale cookies). Retry once without cookies.
+            if not (cookie_opt and _is_format_unavailable(e)):
+                raise
+            logging.warning(f"yt-dlp: no audio formats with cookies, retrying without cookies ({video_id})")
+            with yt_dlp.YoutubeDL(base_opts) as ydl:
+                ydl.download([url])
+
+
         cached = find_cached_audio(video_id)
         if cached and cached.exists():
             return cached
